@@ -80,6 +80,10 @@ object EngineFetch {
         w.layout(0, 0, 1080, 1920)
         w.addJavascriptInterface(Bridge(), "__lbfetch")
         w.webViewClient = object : WebViewClient() {
+                override fun onRenderProcessGone(view: WebView, detail: android.webkit.RenderProcessGoneDetail): Boolean {
+                    try { view.destroy() } catch (e: Exception) {}
+                    return true   // 화면 없는 탭이 죽어도 앱은 그대로
+                }
             override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {}
             override fun onPageFinished(view: WebView, url: String?) {
                 if (cur != null && url != "about:blank") inject(view)

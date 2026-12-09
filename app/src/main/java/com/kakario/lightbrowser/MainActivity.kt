@@ -60,6 +60,9 @@ import androidx.webkit.WebViewFeature
 import org.json.JSONObject
 
 /** 탭 하나 = 웹뷰 하나 */
+/** 페이지를 살려 두는 탭 수 (나머지는 다시 볼 때 다시 불러옴) */
+const val KEEP_LIVE_TABS = 5
+
 class Tab(val webView: WebView) {
     var home = true            // 첫 화면(즐겨찾기)을 보여주는 중인지
     var homeByButton = false   // 홈 버튼으로 첫 화면에 온 경우 → 뒤로가기 시 보던 페이지로 복귀
@@ -71,6 +74,8 @@ class Tab(val webView: WebView) {
     var allowUrl: String? = null       // 사용자가 직접 입력한 주소는 차단하지 않음
     var dialogCount = 0                // 한 페이지에서 띄운 알림창 수
     var thumb: Bitmap? = null          // 탭 목록 미리보기
+    var lastUsed = System.currentTimeMillis()   // 마지막으로 본 때 (오래 안 본 탭은 메모리에서 내려놓음)
+    var frozen = false                 // 메모리 아끼려고 페이지를 내려놓은 상태 (다시 보면 그 주소로 다시 열림)
     /** 탭 고유 번호 (미리보기 파일 이름, 앱을 다시 켜도 유지) */
     var id: Long = newId()
 
@@ -1169,6 +1174,11 @@ class MainActivity : Activity() {
 
     private fun showTab() {
         val t = tab
+        t.lastUsed = System.currentTimeMillis()
+        if (t.frozen) {
+            t.frozen = false
+            t.webView.clearHistory()
+        }
         content.removeAllViews()
         (t.webView.parent as? ViewGroup)?.removeView(t.webView)
         parkCollecting()
@@ -1185,8 +1195,67 @@ class MainActivity : Activity() {
         }
         loading = t.webView.progress in 1..99 && !t.home
         updateUi()
+        freezeOld(KEEP_LIVE_TABS)
         if (::collector.isInitialized) collector.refreshBar()
         if (::live.isInitialized) live.onTabChanged()
+    }
+
+    // ================= 메모리 아끼기 =================
+
+    /**
+     * 최근에 본 탭 몇 개만 페이지를 살려 두고, 나머지는 주소만 기억한 채 페이지를 내려놓음.
+     * 탭이 많아져도 버벅이거나 튕기지 않게. 다시 그 탭을 열면 같은 주소로 다시 불러옴.
+     */
+    private fun freezeOld(keep: Int) {
+        val live = tabs.filter { !it.home && !it.frozen && it !== tab && !(::collector.isInitialized && collector.holds(it.webView)) }
+            .sortedByDescending { it.lastUsed }
+        live.drop((keep - 1).coerceAtLeast(0)).forEach { t ->
+            val u = t.webView.url
+            if (u == null || !u.startsWith("http")) return@forEach
+            t.pendingUrl = u
+            t.frozen = true
+            t.webView.stopLoading()
+            t.webView.loadUrl("about:blank")
+            t.webView.onPause()
+        }
+    }
+
+    /** 폰 메모리가 모자라다고 할 때: 지금 탭만 남기고 내려놓고, 미리보기 그림도 비움(파일에 있음) */
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+            freezeOld(1)
+            tabs.forEach { if (it !== tab) it.thumb = null }
+        }
+    }
+
+    /**
+     * 웹 엔진(페이지 그리는 부분)이 메모리 부족으로 죽었을 때: 앱은 살리고 그 탭만 새로 만들어 다시 엶.
+     * (처리 안 하면 앱 전체가 튕김)
+     */
+    fun onPageCrashed(view: WebView) {
+        val i = tabs.indexOfFirst { it.webView === view }
+        val url = try { view.url } catch (e: Exception) { null }
+        (view.parent as? ViewGroup)?.removeView(view)
+        try { view.destroy() } catch (e: Exception) {}
+        if (i < 0) return
+        val old = tabs[i]
+        val t = Tab(createWebView())
+        t.id = old.id
+        t.title = old.title
+        t.thumb = old.thumb
+        t.opener = old.opener
+        t.desktop = old.desktop
+        t.home = old.home
+        t.openedByLink = old.openedByLink
+        if (url != null && url.startsWith("http")) t.pendingUrl = url
+        tabs[i] = t
+        tabs.forEach { if (it.opener === old) it.opener = t }
+        if (i == cur) {
+            showTab()
+            toast("메모리가 모자라 페이지를 다시 열었어요")
+        } else t.frozen = t.pendingUrl != null
+        freezeOld(KEEP_LIVE_TABS - 1)
     }
 
     /** 탭을 목록에서 빼기만 한다 (웹뷰는 그대로) */
@@ -1677,6 +1746,11 @@ class MainActivity : Activity() {
     }
 
     inner class Client : WebViewClient() {
+        override fun onRenderProcessGone(view: WebView, detail: android.webkit.RenderProcessGoneDetail): Boolean {
+            runOnUiThread { onPageCrashed(view) }
+            return true   // 앱은 계속 살아 있게
+        }
+
         override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
             val scheme = request.url.scheme?.lowercase() ?: return false
             val url = request.url.toString()

@@ -218,6 +218,10 @@ object Sched {
                 w.measure(View.MeasureSpec.makeMeasureSpec(dw, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(dh, View.MeasureSpec.EXACTLY))
                 w.layout(0, 0, dw, dh)
                 w.webViewClient = object : WebViewClient() {
+                override fun onRenderProcessGone(view: WebView, detail: android.webkit.RenderProcessGoneDetail): Boolean {
+                    try { view.destroy() } catch (e: Exception) {}
+                    return true   // 화면 없는 탭이 죽어도 앱은 그대로
+                }
                     override fun onPageFinished(view: WebView, u: String) { ok = true; done.countDown() }
                 }
                 wv = w
@@ -345,6 +349,10 @@ object Sched {
                 main.postDelayed(scroller, if (scroll) 2500 else 4500)
             }
             wv.webViewClient = object : WebViewClient() {
+                override fun onRenderProcessGone(view: WebView, detail: android.webkit.RenderProcessGoneDetail): Boolean {
+                    try { view.destroy() } catch (e: Exception) {}
+                    return true   // 화면 없는 탭이 죽어도 앱은 그대로
+                }
                 override fun onPageFinished(view: WebView, u: String) { rlog("페이지 열림: $u"); finish() }
                 override fun onReceivedError(view: WebView, req: android.webkit.WebResourceRequest, err: android.webkit.WebResourceError) {
                     if (req.isForMainFrame) rlog("페이지 열기 오류: ${err.errorCode} ${err.description}")

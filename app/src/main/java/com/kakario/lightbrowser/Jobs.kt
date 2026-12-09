@@ -56,7 +56,7 @@ class GrabJob(val id: Long, var title: String, val dir: File, val referer: Strin
     val log = StringBuffer()
 
     fun addLog(msg: String) {
-        if (log.length > 400_000) return   // 너무 커지지 않게
+        if (log.length > 150_000) log.delete(0, 50_000)   // 너무 커지지 않게 (오래된 줄부터 버림)
         val t = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.KOREA).format(java.util.Date())
         log.append(t).append("  ").append(msg).append('\n')
     }
@@ -978,7 +978,16 @@ object JobStore {
         j.status = "$head ${j.done} / ${j.total}" + (if (j.dups > 0) " · 중복 ${j.dups} 건너뜀" else "") + (if (j.fixed.isNotEmpty()) " · 화면으로 고침 ${j.fixed.size}" else "") + if (j.fails > 0) " (실패 ${j.fails}: ${j.failSummary()})" else ""
     }
 
+    /** 다 받은 작업이 들고 있던 큰 것들(원본 그림 사본·화면 캡처·주소별 헤더)을 내려놓음 */
+    private fun release(j: GrabJob) {
+        j.recent.clear()
+        j.expect.clear()
+        j.captured.values.forEach { f -> f.delete() }
+        j.captured.clear()
+    }
+
     private fun finish(j: GrabJob) {
+        release(j)
         j.state = GrabJob.DONE
         val size = j.pics.sumOf { it.file.length() }
         j.status = "${j.pics.size}개 받음 · ${Downloads.size(size)}" + (if (j.dups > 0) " · 중복 ${j.dups} 건너뜀" else "") + if (j.fails > 0) " · 실패 ${j.fails} (${j.failSummary()})" else ""

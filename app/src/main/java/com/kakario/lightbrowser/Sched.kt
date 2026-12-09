@@ -310,8 +310,10 @@ object Sched {
         val done = CountDownLatch(1)
         var result = ""
         var title = ""
+        var made: WebView? = null
         main.post {
             val wv = WebView(ctx.applicationContext)
+            made = wv
             wv.settings.javaScriptEnabled = true
             wv.settings.domStorageEnabled = true
             wv.settings.loadsImagesAutomatically = true
@@ -366,7 +368,9 @@ object Sched {
             // 페이지가 끝까지 안 떠도 40초 뒤에는 있는 만큼 모음
             main.postDelayed({ if (!started) rlog("40초 동안 다 안 떠서 있는 만큼 모음"); finish() }, 40_000)
         }
-        done.await(120, TimeUnit.SECONDS)
+        val ok = done.await(120, TimeUnit.SECONDS)
+        // 시간 안에 안 끝났으면 그 화면 없는 탭을 확실히 닫음 (안 닫으면 받을수록 메모리가 쌓여 튕김)
+        if (!ok) main.post { made?.let { w -> try { w.stopLoading(); w.destroy() } catch (e: Exception) {} } }
         return result to title
     }
 

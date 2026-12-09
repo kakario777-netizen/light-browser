@@ -145,7 +145,7 @@ class Collector(private val a: MainActivity) {
         if (!url.startsWith("http")) return null
         val accept = req.requestHeaders["Accept"] ?: req.requestHeaders["accept"] ?: ""
         if (!accept.contains("image") && !imgPath.containsMatchIn(req.url.path ?: "")) return null
-        if (g.headers.size < 8000) g.headers.putIfAbsent(url, HashMap(req.requestHeaders))
+        if (g.headers.size < 2000) g.headers.putIfAbsent(url, HashMap(req.requestHeaders))
         jobs.firstOrNull { it.grab === g }?.lastNetAt = SystemClock.uptimeMillis()
         // 같은 주소도 매번 대신 받음: 같은 주소에 다른 그림이 오는 사이트에서 원본을 잡기 위해
         return JobStore.interceptImage(g, url, req.requestHeaders)

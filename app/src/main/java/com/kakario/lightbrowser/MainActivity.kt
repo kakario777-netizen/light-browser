@@ -351,8 +351,9 @@ class MainActivity : Activity() {
     }
 
     /** 테스트 기록 창: 그대로 복사해서 보내 주면 원인을 볼 수 있게 */
-    fun showTestLog() {
-        val log = Sched.lastTest(this).ifBlank { "아직 테스트 기록이 없어요" }
+    fun showTestLog() = showLog("예약 저장 테스트 기록", Sched.lastTest(this).ifBlank { "아직 테스트 기록이 없어요" })
+
+    fun showLog(title: String, log: String) {
         val tv = TextView(this).apply {
             text = log
             textSize = 12f
@@ -362,7 +363,7 @@ class MainActivity : Activity() {
             setPadding(dp(20), dp(8), dp(20), dp(8))
         }
         AlertDialog.Builder(this)
-            .setTitle("예약 저장 테스트 기록")
+            .setTitle(title)
             .setView(android.widget.ScrollView(this).apply { addView(tv) })
             .setPositiveButton("복사") { _, _ ->
                 getSystemService(android.content.ClipboardManager::class.java)
@@ -532,6 +533,7 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        Diag.install(this)
         store = Store(this)
         adblock = store.adblock
         AdBlock.load(this)
@@ -599,6 +601,12 @@ class MainActivity : Activity() {
             i.getBooleanExtra("open_test_log", false) -> {
                 i.removeExtra("open_test_log")
                 showTestLog()
+                return
+            }
+            i.getBooleanExtra("open_queue", false) -> {
+                i.removeExtra("open_queue")
+                closeOverlays()
+                pages.openQueue()
                 return
             }
             i.getBooleanExtra("open_sched", false) -> {
@@ -669,7 +677,7 @@ class MainActivity : Activity() {
         super.onStop()
         if (::collector.isInitialized) collector.saveAll()
         if (::updater.isInitialized && ::collector.isInitialized) {
-            updater.installOnLeave(busy = collector.hasJobs() || JobStore.activeCount() > 0)
+            updater.installOnLeave(busy = collector.hasJobs() || JobStore.activeCount() > 0 || Queue.busy(this))
         }
         // 넘기며 모으는 중이면 페이지를 미니 창으로 옮겨서 계속 움직이게 함
         if (::collector.isInitialized && collector.hasJobs() && mini.canUse()) {
@@ -2246,16 +2254,18 @@ class MainActivity : Activity() {
 
     /** 작품 하나 받기: 메인 폴더는 지금 목록의 검색어(없으면 '받은 작품') */
     fun getOne(url: String) {
+        fun put(folder: String) {
+            val ahead = Sched.one(this, url, folder)
+            toast(if (ahead > 0) "대기열에 넣었어요 · 앞에 ${ahead}개" else "받기 시작 · 화면 꺼도 돼요")
+        }
         val wv = currentWebView()
         val here = wv?.url ?: ""
         wv?.evaluateJavascript(Sched.SEARCH_JS) { r ->
             val q = try { org.json.JSONTokener(r).nextValue() as? String } catch (e: Exception) { null }
             val s = q?.trim().orEmpty().ifBlank { Sched.searchFromUrl(here) }
-            val folder = if (s.isNotBlank()) Sched.mainName(s, here, null) else "받은 작품"
-            Sched.one(this, url, folder)
+            put(if (s.isNotBlank()) Sched.mainName(s, here, null) else "받은 작품")
             askBatteryOnce()
-            toast("받기 시작 · 알림창에서 진행 상황을 볼 수 있어요 (화면 꺼도 돼요)")
-        } ?: run { Sched.one(this, url, "받은 작품"); toast("받기 시작") }
+        } ?: put("받은 작품")
     }
 
     /** 메뉴·다운로드 화면에서 같이 쓰는 동작 */

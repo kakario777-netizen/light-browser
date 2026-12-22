@@ -7,6 +7,7 @@
     <!-- 화면이 꺼져도 넘기며 모으기·이미지 받기가 계속되도록 -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <!-- 홈·다른 앱에서도 모으는 페이지를 작은 창으로 띄워 계속 움직이게 -->
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
@@ -55,12 +56,16 @@
         <service
             android:name=".BgService"
             android:exported="false"
-            android:foregroundServiceType="dataSync" />
+            android:foregroundServiceType="dataSync|specialUse">
+            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="user_requested_long_download_queue" />
+        </service>
         <!-- 예약 저장이 화면 꺼진 채로 오래 돌 수 있게 (WorkManager 포그라운드) -->
         <service
             android:name="androidx.work.impl.foreground.SystemForegroundService"
-            android:foregroundServiceType="dataSync"
-            tools:node="merge" />
+            android:foregroundServiceType="dataSync|specialUse"
+            tools:node="merge">
+            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="user_requested_long_download_queue" />
+        </service>
         <receiver android:name=".InstallResultReceiver" android:exported="false" />
         <receiver android:name=".UpdatedReceiver" android:exported="false">
             <intent-filter>

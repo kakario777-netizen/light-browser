@@ -36,6 +36,7 @@ class InstallResultReceiver : BroadcastReceiver() {
 class UpdatedReceiver : BroadcastReceiver() {
     override fun onReceive(ctx: Context, intent: Intent) {
         if (intent.action != Intent.ACTION_MY_PACKAGE_REPLACED) return
+        if (Queue.waiting(ctx) > 0) Queue.kick(ctx)   // 받던 대기열은 업데이트 뒤에 이어서
         val p = ctx.getSharedPreferences("browser", Context.MODE_PRIVATE)
         if (!p.getBoolean("relaunchAfterUpdate", true)) return
         p.edit().putBoolean("relaunchAfterUpdate", false).apply()

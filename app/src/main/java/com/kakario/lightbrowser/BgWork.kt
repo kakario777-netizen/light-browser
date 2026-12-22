@@ -179,7 +179,9 @@ class BgService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val n = BgWork.build(this)
-        if (Build.VERSION.SDK_INT >= 29) startForeground(BgWork.ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        // 안드로이드 14+: dataSync는 하루 6시간 제한이 있어 제한 없는 종류로
+        if (Build.VERSION.SDK_INT >= 34) startForeground(BgWork.ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+        else if (Build.VERSION.SDK_INT >= 29) startForeground(BgWork.ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
         else startForeground(BgWork.ID, n)
         acquire()
         if (!BgWork.running) stopSelf()

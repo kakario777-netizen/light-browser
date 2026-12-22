@@ -7,7 +7,6 @@ import android.app.PendingIntent
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
-import android.content.pm.ServiceInfo
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Build
@@ -20,7 +19,6 @@ import android.webkit.CookieManager
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.work.ExistingWorkPolicy
-import androidx.work.ForegroundInfo
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.Worker
@@ -122,6 +120,7 @@ object Sched {
         saveAll(ctx, l)
     }
 
+    @Synchronized
     fun add(ctx: Context, it: Item, runNow: Boolean) {
         val l = list(ctx)
         l.add(it)
@@ -130,11 +129,12 @@ object Sched {
     }
 
     fun remove(ctx: Context, id: Long) {
-        saveAll(ctx, list(ctx).filter { it.id != id })
+        synchronized(this) { saveAll(ctx, list(ctx).filter { it.id != id }) }
+        Queue.removeId(ctx, Queue.FULL, id)
+        Queue.removeId(ctx, Queue.SCHED, id)
         WorkManager.getInstance(ctx).cancelUniqueWork("sched-$id")
         File(ctx.filesDir, "sched/$id.json").delete()
         File(ctx.filesDir, "sched/$id.links").delete()
-        WorkManager.getInstance(ctx).cancelUniqueWork("bf-$id")
     }
 
     /** 다음 실행 예약 (delay를 주면 그만큼 뒤에, 아니면 주기·시각대로) */
@@ -171,6 +171,9 @@ object Sched {
     fun ensure(ctx: Context) {
         val now = System.currentTimeMillis()
         list(ctx).filter { it.enabled && !it.full }.forEach { if (it.nextAt < now - 60_000) plan(ctx, it, 10_000L) }
+        // 받다가 앱이 꺼졌으면 남은 대기열을 이어서
+        list(ctx).filter { it.bfPage != 0 }.forEach { x -> if (Queue.list(ctx).none { q -> q.kind == Queue.FULL && q.id == x.id }) Queue.add(ctx, Queue.FULL, x.id) }
+        if (Queue.waiting(ctx) > 0) Queue.kick(ctx)
     }
 
     // ---------------- 실제 실행 ----------------
@@ -179,6 +182,7 @@ object Sched {
 
     /** 페이지를 화면 없이 열어서 그림 주소들을 모음 (주소 → 그림 너비, 모르면 -1) */
     fun collect(ctx: Context, url: String, onlyPost: Boolean = false): Pair<Map<String, Int>, String> {
+        lastReader = null   // 앞 작품의 뷰어 주소가 남아 있으면 안 됨
         val (res, title) = loadAndRun(ctx, url, if (onlyPost) POST_JS else COLLECT_JS, scroll = true)
         val m = LinkedHashMap<String, Int>()
         try {
@@ -202,11 +206,15 @@ object Sched {
 
     /** 화면 없는 탭 하나를 열어 두고, 일하는 스레드에서 차례로 시키기 */
     class Headless(private val ctx: Context) {
-        private var wv: WebView? = null
+        @Volatile private var wv: WebView? = null
+        /** 페이지 엔진이 죽었는지 */
+        @Volatile var dead = false
+            private set
 
         fun open(url: String): Boolean {
             val done = CountDownLatch(1)
             var ok = false
+            dead = false
             main.post {
                 val w = WebView(ctx.applicationContext)
                 w.settings.javaScriptEnabled = true
@@ -219,7 +227,11 @@ object Sched {
                 w.layout(0, 0, dw, dh)
                 w.webViewClient = object : WebViewClient() {
                 override fun onRenderProcessGone(view: WebView, detail: android.webkit.RenderProcessGoneDetail): Boolean {
+                    dead = true
+                    engineDied = true
+                    if (wv === view) wv = null
                     try { view.destroy() } catch (e: Exception) {}
+                    done.countDown()
                     return true   // 화면 없는 탭이 죽어도 앱은 그대로
                 }
                     override fun onPageFinished(view: WebView, u: String) { ok = true; done.countDown() }
@@ -249,6 +261,9 @@ object Sched {
         fun close() = main.post { wv?.stopLoading(); wv?.destroy(); wv = null }
     }
 
+    /** 이번 글을 받는 동안 페이지 엔진이 죽었는지 (죽었으면 그 글을 다시) */
+    @Volatile private var engineDied = false
+
     private const val COUNT_JS = "(function(){try{if(typeof galleryinfo!='undefined'&&galleryinfo.files)return ''+galleryinfo.files.length}catch(e){}" +
         "var s=document.querySelector('select');if(s&&s.options.length>1)return ''+s.options.length;return '0'})()"
 
@@ -273,16 +288,27 @@ object Sched {
             var prev = ""
             var miss = 0
             for (n in 1..(if (count > 0) count else 3000)) {
-                if (n > 1) h.eval("location.hash='#$n';'1'")
                 var src = ""
-                val t0 = System.currentTimeMillis()
-                while (System.currentTimeMillis() - t0 < 6000) {
-                    Thread.sleep(250)
-                    val r = h.eval(MAIN_IMG_JS)
-                    val s = r.substringBeforeLast('|')
-                    val nw = r.substringAfterLast('|').toIntOrNull() ?: 0
-                    // 다 뜬 '진짜' 그림만: 로딩 중 그림(작은 빈 그림)이나 이미 모은 앞 장은 기다림
-                    if (s.startsWith("http") && s != prev && s !in out && nw >= 300) { src = s; break }
+                for (attempt in 0 until 3) {
+                    Queue.check()
+                    if (h.dead || (attempt == 0 && n % 150 == 0)) {
+                        // 한 페이지에 그림이 계속 쌓이지 않게 가끔 새로 엶 (엔진이 죽었을 때도)
+                        val died = h.dead
+                        h.close()
+                        if (died) Queue.sleep(2000)
+                        if (!h.open("$base#$n")) rlog("그림 뷰어를 다시 못 열었어요 (${n}장째)")
+                        Thread.sleep(2500)
+                    } else if (n > 1) h.eval("location.hash='#$n';'1'")
+                    val t0 = System.currentTimeMillis()
+                    while (System.currentTimeMillis() - t0 < 6000 && !h.dead) {
+                        Thread.sleep(250)
+                        val r = h.eval(MAIN_IMG_JS)
+                        val s = r.substringBeforeLast('|')
+                        val nw = r.substringAfterLast('|').toIntOrNull() ?: 0
+                        // 다 뜬 '진짜' 그림만: 로딩 중 그림(작은 빈 그림)이나 이미 모은 앞 장은 기다림
+                        if (s.startsWith("http") && s != prev && s !in out && nw >= 300) { src = s; break }
+                    }
+                    if (src.isNotEmpty() || !h.dead) break   // 엔진이 죽었을 때만 같은 장을 다시
                 }
                 if (src.isEmpty()) {
                     miss++
@@ -307,7 +333,9 @@ object Sched {
 
     /** 페이지를 화면 없이 열고(새 탭처럼) JS를 돌린 결과와 제목. 끝나면 그 '탭'은 닫음 */
     fun loadAndRun(ctx: Context, url: String, js: String, scroll: Boolean): Pair<String, String> {
+        Queue.check()
         val done = CountDownLatch(1)
+        var gone = false
         var result = ""
         var title = ""
         var made: WebView? = null
@@ -326,13 +354,14 @@ object Sched {
             wv.layout(0, 0, w, h)
             var started = false
             fun finish() {
-                if (started) return
+                if (started || gone) return
                 started = true
                 // 아래로 조금씩 내리며 늦게 뜨는 그림까지 불러옴
                 var k = 0
                 val steps = 14
                 val scroller = object : Runnable {
                     override fun run() {
+                        if (gone) return
                         if (scroll && k <= steps) {
                             wv.evaluateJavascript("window.scrollTo(0,(document.body?document.body.scrollHeight:0)*$k/$steps)", null)
                             k++
@@ -352,7 +381,12 @@ object Sched {
             }
             wv.webViewClient = object : WebViewClient() {
                 override fun onRenderProcessGone(view: WebView, detail: android.webkit.RenderProcessGoneDetail): Boolean {
+                    gone = true
+                    engineDied = true
+                    made = null
+                    rlog("페이지 엔진이 죽음 · 다시 시도")
                     try { view.destroy() } catch (e: Exception) {}
+                    done.countDown()
                     return true   // 화면 없는 탭이 죽어도 앱은 그대로
                 }
                 override fun onPageFinished(view: WebView, u: String) { rlog("페이지 열림: $u"); finish() }
@@ -370,7 +404,7 @@ object Sched {
         }
         val ok = done.await(120, TimeUnit.SECONDS)
         // 시간 안에 안 끝났으면 그 화면 없는 탭을 확실히 닫음 (안 닫으면 받을수록 메모리가 쌓여 튕김)
-        if (!ok) main.post { made?.let { w -> try { w.stopLoading(); w.destroy() } catch (e: Exception) {} } }
+        if (!ok) main.post { gone = true; made?.let { w -> try { w.stopLoading(); w.destroy() } catch (e: Exception) {} } }
         return result to title
     }
 
@@ -472,28 +506,20 @@ object Sched {
         return best[0].first to best.maxOf { it.second }
     }
 
-    /** 작품 하나 받기 (꾸욱 → '이 작품 받기'): 화면 없이 받아 zip으로. 여러 개 누르면 차례로 */
-    fun one(ctx: Context, post: String, folder: String) {
-        val req = OneTimeWorkRequestBuilder<OneWorker>()
-            .setInputData(workDataOf("post" to post, "folder" to folder)).build()
-        WorkManager.getInstance(ctx).enqueueUniqueWork("one-queue", ExistingWorkPolicy.APPEND_OR_REPLACE, req)
-    }
+    /** 작품 하나 받기 (꾸욱 → '이 작품 받기'): 대기열에 넣기만 함. 앞에 남은 개수를 돌려줌 */
+    fun one(ctx: Context, post: String, folder: String): Int = Queue.add(ctx, Queue.ONE, post = post, folder = folder)
 
-    /** 테스트: 글 하나를 지금 바로 (화면 없이) 받아 봄 */
-    fun test(ctx: Context, post: String, ftp: Boolean) {
-        val req = OneTimeWorkRequestBuilder<TestWorker>().setInputData(workDataOf("post" to post, "ftp" to ftp)).build()
-        WorkManager.getInstance(ctx).enqueueUniqueWork("sched-test", ExistingWorkPolicy.REPLACE, req)
-    }
+    /** 테스트: 글 하나를 (화면 없이) 받아 봄 */
+    fun test(ctx: Context, post: String, ftp: Boolean) { Queue.add(ctx, Queue.TEST, post = post, ftp = ftp) }
 
     /** 처음부터 전부 받기 시작: 마지막 쪽 맨 아래 글부터 1쪽 맨 위 글까지 */
     fun startBackfill(ctx: Context, id: Long) {
-        update(ctx, id) { x -> x.bfPage = -1; x.bfText = "쪽 수 알아보는 중…" }
-        val req = OneTimeWorkRequestBuilder<BackfillWorker>().setInputData(workDataOf("id" to id)).build()
-        WorkManager.getInstance(ctx).enqueueUniqueWork("bf-$id", ExistingWorkPolicy.REPLACE, req)
+        update(ctx, id) { x -> if (x.bfPage <= 0) x.bfPage = -1; x.bfText = "차례 기다리는 중" }
+        Queue.add(ctx, Queue.FULL, id)
     }
 
     fun stopBackfill(ctx: Context, id: Long) {
-        WorkManager.getInstance(ctx).cancelUniqueWork("bf-$id")
+        Queue.removeId(ctx, Queue.FULL, id)
         update(ctx, id) { x -> x.bfPage = 0; x.bfText = "전부 받기 멈춤" }
     }
 
@@ -529,8 +555,16 @@ object Sched {
     }
 
     /** 글 하나 (처음부터 전부 받기에서 씀) */
-    fun savePost(ctx: Context, it: Item, post: String, up: Ftp.Session?): Int =
-        saveImagesOf(ctx, Item(it.id, post, it.name, 0, minPx = it.minPx, zip = it.zip), folderOverride = "", up = up).first.coerceAtLeast(0)
+    fun savePost(ctx: Context, it: Item, post: String, up: Ftp.Session?): Int {
+        var n = 0
+        for (t in 0 until 3) {
+            engineDied = false
+            n = saveImagesOf(ctx, Item(it.id, post, it.name, 0, minPx = it.minPx, zip = it.zip), folderOverride = "", up = up).first.coerceAtLeast(0)
+            if (n > 0 || !engineDied) break
+            Queue.sleep(3000)   // 페이지 엔진이 죽어서 못 받은 것 → 잠깐 쉬고 다시
+        }
+        return n
+    }
 
     /**
      * 글 본문 그림만: 아래쪽 '다른 글' 미리보기·추천 글 썸네일은 빼기.
@@ -611,6 +645,7 @@ object Sched {
         val tmp = File(ctx.cacheDir, "schedzip/${it.id}_${System.nanoTime()}").apply { if (zipMode) mkdirs() }
         var idx = 0
         for ((u, w) in found) {
+            Queue.check()
             idx++
             if (u in seen) { rlog("건너뜀 (이미 받음): $u"); continue }
             if (w in 1 until it.minPx) { seen.add(u); rlog("건너뜀 (작은 그림 ${w}px): $u"); continue }
@@ -859,6 +894,8 @@ object Sched {
             .setStyle(Notification.BigTextStyle().bigText(name))
             .setOnlyAlertOnce(true)
             .setOngoing(true)
+            .setContentIntent(PendingIntent.getActivity(ctx, 902, Intent(ctx, MainActivity::class.java).putExtra("open_queue", true)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT))
             .build()
     }
 
@@ -876,183 +913,198 @@ object Sched {
                 .setAutoCancel(true)
                 .build())
     }
-}
 
-/** 화면이 꺼져도 받는 동안 폰이 잠들지 않게 */
-private inline fun <T> awake(ctx: Context, tag: String, f: () -> T): T {
-    val wl = (ctx.getSystemService(Context.POWER_SERVICE) as android.os.PowerManager)
-        .newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "lightbrowser:$tag").apply { setReferenceCounted(false); acquire(60 * 60 * 1000L) }
-    try { return f() } finally { runCatching { wl.release() } }
-}
+    // ---------------- 대기열에서 하나씩 ----------------
 
-private fun Worker.goForeground(id: Long, text: String, title: String = "예약 저장 중") {
-    try {
-        val n = Sched.working(applicationContext, text, title)
-        val info = if (Build.VERSION.SDK_INT >= 29)
-            ForegroundInfo(4100 + (id % 100).toInt(), n, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
-        else ForegroundInfo(4100 + (id % 100).toInt(), n)
-        setForegroundAsync(info).get()
-    } catch (e: Exception) {
+    private var oneDone = 0
+
+    /** 대기열의 하나를 실행. 끝났으면 true (대기열에서 빠짐), 비켜 주거나 실패로 남기면 false */
+    fun runReq(ctx: Context, r: Queue.Req): Boolean = when (r.kind) {
+        Queue.ONE -> runOne(ctx, r)
+        Queue.TEST -> runTest(ctx, r)
+        Queue.SCHED -> runSched(ctx, r)
+        Queue.FULL -> runFull(ctx, r)
+        else -> true
     }
-}
 
-/**
- * 처음부터 전부 받기: 마지막 쪽 → 1쪽, 쪽마다 맨 아래 글 → 맨 위 글 순서로.
- * 글 하나 받을 때마다 어디까지 했는지 저장해서, 끊겨도 그 다음부터 이어 받음.
- * 오래 걸리니 30개쯤마다 끊어서 다시 이어 돌림.
- */
-class BackfillWorker(ctx: Context, params: WorkerParameters) : Worker(ctx, params) {
-    override fun doWork(): Result = awake(applicationContext, "backfill") { work() }
-
-    private fun work(): Result {
-        val ctx = applicationContext
-        val id = inputData.getLong("id", -1)
-        var it = Sched.list(ctx).firstOrNull { x -> x.id == id } ?: return Result.success()
-        goForeground(id, "${it.name} · 처음부터 전부 받기")
-        if (it.bfPage <= 0 || it.bfTpl.isEmpty()) {
-            // 처음: 목록에서 쪽 주소 틀과 마지막 쪽 찾기
-            val (res, _) = Sched.loadAndRun(ctx, it.url, Sched.LINKS_JS, scroll = false)
-            val tpl = Sched.pageTemplate(it.url, Sched.parseRaw(res))
-            if (tpl == null) {
-                Sched.update(ctx, id) { x -> x.bfPage = 0; x.bfText = "목록 아래 쪽 번호를 못 찾았어요" }
-                return Result.success()
-            }
-            // 쪽 번호 줄에 끝 쪽이 다 안 보일 수 있어서, 마지막으로 보인 쪽을 열어 더 큰 번호가 있는지 몇 번 더 확인
-            var max = tpl.second
-            for (r in 0 until 8) {
-                val (r2, _) = Sched.loadAndRun(ctx, tpl.first.replace("{N}", max.toString()), Sched.LINKS_JS, scroll = false)
-                val more = Sched.pageTemplate(it.url, Sched.parseRaw(r2))?.second ?: 0
-                if (more <= max) break
-                max = more
-            }
-            Sched.update(ctx, id) { x -> x.bfTpl = tpl.first; x.bfMax = max; x.bfPage = max; x.bfText = "마지막 ${max}쪽부터 시작" }
-            it = Sched.list(ctx).first { x -> x.id == id }
-        }
+    private fun runOne(ctx: Context, r: Queue.Req): Boolean {
+        val title = "작품 받기 · ${r.folder}"
+        if (!Queue.begin(ctx, r, r.post)) { Queue.failed(ctx, r, "받다가 앱이 여러 번 꺼져서 건너뜀"); return false }
+        Queue.note(ctx, title, "여는 중…", force = true)
+        progress = { name, k -> Queue.note(ctx, title, "$name\n${k}장 받음") }
         val conf = Ftp.conf(ctx)
-        val up = if (it.ftp && conf.ok) Ftp.Session(conf) else null
-        var done = 0
+        val up = if (conf.ok) Ftp.Session(conf) else null
         try {
-            val seenF = Sched.seenFile(ctx, id)
-            val seen = LinkedHashSet<String>()
-            try { org.json.JSONArray(seenF.readText()).let { a -> for (i in 0 until a.length()) seen.add(a.getString(i)) } } catch (e: Exception) {}
-            val shapes = it.patterns.toSet()
-            var page = it.bfPage
-            val base = it.total
-            var lastNote = 0L
-            // 알림: 제목 = 메인 폴더, 내용 = 작품 이름 · 이 작품 n장 · 누적 m장 · 쪽
-            Sched.progress = { post, n ->
-                val now = System.currentTimeMillis()
-                if (now - lastNote > 1000) {
-                    lastNote = now
-                    val sum = Sched.list(ctx).firstOrNull { x -> x.id == id }?.total ?: base
-                    goForeground(id, "$post\n이 작품 ${n}장 · 누적 ${sum + n}장 · ${page}/${it.bfMax}쪽", "전부 받기 · ${it.name}")
-                }
-            }
-            while (page >= 1 && !isStopped) {
-                val (res, _) = Sched.loadAndRun(ctx, it.bfTpl.replace("{N}", page.toString()), Sched.LINKS_JS, scroll = false)
-                val posts = Sched.parseLinks(res).filter { l -> shapes.isEmpty() || Sched.shape(l) in shapes }
-                // 쪽 안에서는 맨 아래(오래된) 글부터
-                for (post in posts.reversed()) {
-                    if (isStopped) return Result.success()
-                    if (post in seen) continue
-                    val n = Sched.savePost(ctx, it, post, up)
-                    seen.add(post)
-                    done++
-                    runCatching { seenF.writeText(org.json.JSONArray(seen.toList().takeLast(50000)).toString()) }
-                    Sched.update(ctx, id) { x -> x.total += n; x.bfText = "${page}쪽 받는 중 (${it.bfMax}쪽 중) · 누적 ${x.total}장" }
-                    val sum = Sched.list(ctx).firstOrNull { x -> x.id == id }?.total ?: 0
-                    goForeground(id, "작품 하나 끝 · ${n}장\n누적 ${sum}장 · ${page}/${it.bfMax}쪽 · 이번에 작품 ${done}개", "전부 받기 · ${it.name}")
-                    if (done >= 30) {
-                        // 너무 오래 붙잡지 않게 끊고 이어서 다시
-                        Sched.update(ctx, id) { x -> x.bfPage = page }
-                        WorkManager.getInstance(ctx).enqueueUniqueWork("bf-$id", ExistingWorkPolicy.APPEND_OR_REPLACE,
-                            OneTimeWorkRequestBuilder<BackfillWorker>().setInputData(workDataOf("id" to id)).build())
-                        return Result.success()
-                    }
-                }
-                page--
-                Sched.update(ctx, id) { x -> x.bfPage = page.coerceAtLeast(0) }
-            }
-            if (page < 1) {
-                Sched.update(ctx, id) { x -> x.bfPage = 0; x.bfText = "처음부터 전부 받기 끝 (${it.bfMax}쪽)" }
-                Sched.list(ctx).firstOrNull { x -> x.id == id }?.let { x -> Sched.doneNote(ctx, x, "처음부터 전부 받기 끝 · ${it.bfMax}쪽") }
-            }
+            var n = savePost(ctx, Item(2, r.post, r.folder, 0), r.post, up)
+            if (n == 0) { Queue.sleep(5000); n = savePost(ctx, Item(2, r.post, r.folder, 0), r.post, up) }
+            if (n == 0) { Queue.failed(ctx, r, "그림을 못 받음"); return false }
+            oneDone++
+            // 알림은 하나만 두고 고쳐 씀 (작품마다 쌓이지 않게)
+            doneNote(ctx, Item(2000, r.post, r.folder, 0), "작품 ${oneDone}개 받음 · 방금 ${n}장" +
+                (up?.let { u -> if (u.error == null) " · FTP에도 올림" else " · FTP 오류: ${u.error}" } ?: ""))
+            return true
         } finally {
             up?.close()
         }
+    }
+
+    private fun runTest(ctx: Context, r: Queue.Req): Boolean {
+        if (!Queue.begin(ctx, r, r.post)) return true
+        Queue.note(ctx, "받기 테스트", "테스트 받는 중", force = true)
+        progress = { p, k -> Queue.note(ctx, "받기 테스트", "$p\n이 작품 ${k}장") }
+        val conf = Ftp.conf(ctx)
+        val up = if (r.ftp && conf.ok) Ftp.Session(conf) else null
+        val started = System.currentTimeMillis()
+        val rep = StringBuilder()
+        report = rep
+        try {
+            val pm = ctx.getSystemService(android.os.PowerManager::class.java)
+            rep.append("테스트 시작 · 화면 ${if (pm.isInteractive) "켜짐" else "꺼짐"} · 배터리 최적화 ${if (pm.isIgnoringBatteryOptimizations(ctx.packageName)) "빠짐" else "켜짐"}\n")
+            val n = try { savePost(ctx, Item(1, r.post, "테스트", 0), r.post, up) } catch (e: Exception) {
+                rep.append("오류: ${e.javaClass.simpleName} ${e.message}\n"); 0
+            }
+            rep.append("끝 · 화면 ${if (pm.isInteractive) "켜짐" else "꺼짐"} · 저장 ${n}장" + (up?.error?.let { " · FTP 오류: $it" } ?: "") + "\n")
+            setLastTest(ctx, rep.toString())
+            val secs = (System.currentTimeMillis() - started) / 1000
+            val text = (if (n > 0) "그림 ${n}장 저장 (${secs}초)" else "그림을 못 받았어요 (${secs}초)") +
+                (up?.error?.let { " · FTP 오류: $it" } ?: if (up != null) " · FTP에도 올림" else "")
+            doneNote(ctx, Item(1, r.post, "테스트", 0), text, test = true)
+        } finally {
+            report = null
+            up?.close()
+        }
+        return true
+    }
+
+    private fun runSched(ctx: Context, r: Queue.Req): Boolean {
+        val it = list(ctx).firstOrNull { x -> x.id == r.id } ?: return true
+        if (!it.enabled) return true
+        if (Queue.begin(ctx, r, it.url)) {
+            val title = "예약 저장 · ${it.name}"
+            Queue.note(ctx, title, "확인 중…", force = true)
+            progress = { post, n -> Queue.note(ctx, title, "$post\n이 작품 ${n}장") }
+            val (n, text) = try { runOnce(ctx, it) } catch (e: Exception) { 0 to "실패: ${e.message ?: e.javaClass.simpleName}" }
+            update(ctx, r.id) { x ->
+                x.lastRun = System.currentTimeMillis()
+                x.lastResult = text
+                x.total += n
+            }
+            if (n > 0) doneNote(ctx, it, text)
+        } else update(ctx, r.id) { x -> x.lastRun = System.currentTimeMillis(); x.lastResult = "받다가 앱이 여러 번 꺼져서 이번은 건너뜀" }
+        list(ctx).firstOrNull { x -> x.id == r.id }?.let { x -> plan(ctx, x) }
+        return true
+    }
+
+    /** 목록 페이지의 링크들. 안 열리면 잠깐 쉬었다가 몇 번 더 */
+    private fun openList(ctx: Context, url: String): String {
+        for (t in 0 until 4) {
+            if (t > 0) Queue.sleep(t * 10_000L)
+            val (res, _) = loadAndRun(ctx, url, LINKS_JS, scroll = false)
+            if (parseLinks(res).isNotEmpty()) return res
+        }
+        return ""
+    }
+
+    /**
+     * 처음부터 전부 받기: 마지막 쪽 → 1쪽, 쪽마다 맨 아래 글 → 맨 위 글 순서로.
+     * 글 하나 받을 때마다 어디까지 했는지 저장해서, 끊겨도 그 다음부터 이어 받음.
+     * 글 하나 끝날 때마다 먼저 할 것(작품 받기·예약)이 있으면 비켜 줌.
+     */
+    private fun runFull(ctx: Context, r: Queue.Req): Boolean {
+        val id = r.id
+        var it = list(ctx).firstOrNull { x -> x.id == id } ?: return true
+        val title = "전부 받기 · ${it.name}"
+        Queue.note(ctx, title, "목록 여는 중…", force = true)
+        fun fail(why: String): Boolean {
+            update(ctx, id) { x -> x.bfText = why }
+            Queue.failed(ctx, r, why)
+            return false
+        }
+        if (it.bfPage <= 0 || it.bfTpl.isEmpty()) {
+            // 처음: 목록에서 쪽 주소 틀과 마지막 쪽 찾기
+            val res = openList(ctx, it.url)
+            if (res.isEmpty()) return fail("목록 페이지가 안 열려요")
+            val tpl = pageTemplate(it.url, parseRaw(res))
+            if (tpl == null) {
+                update(ctx, id) { x -> x.bfPage = 0; x.bfText = "목록 아래 쪽 번호를 못 찾았어요" }
+                return true
+            }
+            // 쪽 번호 줄에 끝 쪽이 다 안 보일 수 있어서, 마지막으로 보인 쪽을 열어 더 큰 번호가 있는지 몇 번 더 확인
+            var max = tpl.second
+            for (k in 0 until 8) {
+                val (r2, _) = loadAndRun(ctx, tpl.first.replace("{N}", max.toString()), LINKS_JS, scroll = false)
+                val more = pageTemplate(it.url, parseRaw(r2))?.second ?: 0
+                if (more <= max) break
+                max = more
+            }
+            Queue.check()
+            update(ctx, id) { x -> x.bfTpl = tpl.first; x.bfMax = max; x.bfPage = max; x.bfText = "마지막 ${max}쪽부터 시작" }
+            it = list(ctx).firstOrNull { x -> x.id == id } ?: return true
+        }
+        val conf = Ftp.conf(ctx)
+        val up = if (it.ftp && conf.ok) Ftp.Session(conf) else null
+        try {
+            val seenF = seenFile(ctx, id)
+            val seen = LinkedHashSet<String>()
+            try { JSONArray(seenF.readText()).let { a -> for (i in 0 until a.length()) seen.add(a.getString(i)) } } catch (e: Exception) {}
+            val shapes = it.patterns.toSet()
+            var page = it.bfPage
+            var sum = it.total
+            progress = { post, n -> Queue.note(ctx, title, "$post\n이 작품 ${n}장 · 누적 ${sum + n}장 · ${page}/${it.bfMax}쪽") }
+            while (page >= 1) {
+                val res = openList(ctx, it.bfTpl.replace("{N}", page.toString()))
+                if (res.isEmpty()) return fail("${page}쪽이 안 열려서 멈춤")
+                val posts = parseLinks(res).filter { l -> shapes.isEmpty() || shape(l) in shapes }
+                // 쪽 안에서는 맨 아래(오래된) 글부터
+                for (post in posts.reversed()) {
+                    if (post in seen) continue
+                    Queue.check()
+                    if (Queue.urgent(ctx)) {
+                        update(ctx, id) { x -> x.bfText = "${page}쪽까지 · 먼저 할 것 하고 이어 받아요" }
+                        return false
+                    }
+                    val n = if (Queue.begin(ctx, r, post)) savePost(ctx, it, post, up) else 0
+                    if (n == 0) Queue.check()   // 인터넷이 끊겨 멈춘 것이면 '받은 글'로 치지 않음
+                    Queue.end(ctx, r)
+                    seen.add(post)
+                    runCatching { seenF.writeText(JSONArray(seen.toList().takeLast(50000)).toString()) }
+                    sum += n
+                    update(ctx, id) { x -> x.total += n; x.bfText = "${page}쪽 받는 중 (${it.bfMax}쪽 중) · 누적 ${x.total}장" }
+                }
+                Queue.check()
+                page--
+                update(ctx, id) { x -> x.bfPage = page.coerceAtLeast(0) }
+            }
+            update(ctx, id) { x -> x.bfPage = 0; x.bfText = "처음부터 전부 받기 끝 (${it.bfMax}쪽)" }
+            doneNote(ctx, it, "처음부터 전부 받기 끝 · ${it.bfMax}쪽")
+        } finally {
+            up?.close()
+        }
+        return true
+    }
+}
+
+/** 예약된 때가 되면 깨어나서 대기열에 넣기만 함 (받기는 QueueWorker가 차례대로) */
+class SchedWorker(ctx: Context, params: WorkerParameters) : Worker(ctx, params) {
+    override fun doWork(): Result {
+        val id = inputData.getLong("id", -1)
+        if (Sched.list(applicationContext).any { x -> x.id == id && x.enabled }) Queue.add(applicationContext, Queue.SCHED, id)
         return Result.success()
     }
 }
 
-/** 작품 하나 받기 */
-class OneWorker(ctx: Context, params: WorkerParameters) : Worker(ctx, params) {
-    override fun doWork(): Result = awake(applicationContext, "one") {
-        val ctx = applicationContext
-        val post = inputData.getString("post") ?: return@awake Result.success()
-        val folder = inputData.getString("folder")?.ifBlank { null } ?: "받은 작품"
-        goForeground(2, "여는 중…", "작품 받기 · $folder")
-        Sched.progress = { name, k -> goForeground(2, "$name\n${k}장 받음", "작품 받기 · $folder") }
-        val conf = Ftp.conf(ctx)
-        val up = if (conf.ok) Ftp.Session(conf) else null
-        val n = try { Sched.savePost(ctx, Sched.Item(2, post, folder, 0), post, up) } catch (e: Exception) { 0 }
-        up?.close()
-        Sched.progress = null
-        Sched.doneNote(ctx, Sched.Item(2000 + (System.currentTimeMillis() % 900), post, folder, 0),
-            if (n > 0) "${n}장 받아 압축 저장" + (if (up != null && up.error == null) " · FTP에도 올림" else "") else "그림을 못 받았어요")
-        Result.success()
-    }
-}
-
-/** 설정 › 테스트 */
-class TestWorker(ctx: Context, params: WorkerParameters) : Worker(ctx, params) {
-    override fun doWork(): Result = awake(applicationContext, "test") {
-        val ctx = applicationContext
-        val post = inputData.getString("post") ?: return@awake Result.success()
-        goForeground(1, "테스트 받는 중", "받기 테스트")
-        Sched.progress = { post, k -> goForeground(1, "$post\n이 작품 ${k}장", "받기 테스트") }
-        val conf = Ftp.conf(ctx)
-        val up = if (inputData.getBoolean("ftp", false) && conf.ok) Ftp.Session(conf) else null
-        val started = System.currentTimeMillis()
-        Sched.report = StringBuilder()
-        val pm = ctx.getSystemService(android.os.PowerManager::class.java)
-        Sched.report?.append("테스트 시작 · 화면 ${if (pm.isInteractive) "켜짐" else "꺼짐"} · 배터리 최적화 ${if (pm.isIgnoringBatteryOptimizations(ctx.packageName)) "빠짐" else "켜짐"}\n")
-        val n = try { Sched.savePost(ctx, Sched.Item(1, post, "테스트", 0), post, up) } catch (e: Exception) {
-            Sched.report?.append("오류: ${e.javaClass.simpleName} ${e.message}\n"); 0
-        }
-        up?.close()
-        Sched.report?.append("끝 · 화면 ${if (pm.isInteractive) "켜짐" else "꺼짐"} · 저장 ${n}장" + (up?.error?.let { " · FTP 오류: $it" } ?: "") + "\n")
-        Sched.setLastTest(ctx, Sched.report.toString())
-        Sched.report = null
-        val secs = (System.currentTimeMillis() - started) / 1000
-        val text = (if (n > 0) "그림 ${n}장 저장 (${secs}초)" else "그림을 못 받았어요 (${secs}초)") +
-            (up?.error?.let { " · FTP 오류: $it" } ?: if (up != null) " · FTP에도 올림" else "")
-        Sched.doneNote(ctx, Sched.Item(1, post, "테스트", 0), text, test = true)
-        Result.success()
-    }
-}
-
-/** 예약된 때가 되면 깨어나서 한 번 실행하고, 다음 실행을 다시 예약 */
-class SchedWorker(ctx: Context, params: WorkerParameters) : Worker(ctx, params) {
-    override fun doWork(): Result = awake(applicationContext, "sched") { work() }
-
-    private fun work(): Result {
+/** 예전 빌드가 걸어 둔 작업이 남아 있으면 대기열로 옮김 */
+class BackfillWorker(ctx: Context, params: WorkerParameters) : Worker(ctx, params) {
+    override fun doWork(): Result {
         val id = inputData.getLong("id", -1)
-        val it = Sched.list(applicationContext).firstOrNull { x -> x.id == id } ?: return Result.success()
-        if (!it.enabled) return Result.success()
-        goForeground(id, "확인 중…", "예약 저장 · ${it.name}")
-        var lastNote = 0L
-        Sched.progress = { post, n ->
-            val now = System.currentTimeMillis()
-            if (now - lastNote > 1000) { lastNote = now; goForeground(id, "$post\n이 작품 ${n}장 · 누적 ${it.total + n}장", "예약 저장 · ${it.name}") }
-        }
-        val (n, text) = try { Sched.runOnce(applicationContext, it) } catch (e: Exception) { 0 to "실패: ${e.message ?: e.javaClass.simpleName}" }
-        Sched.update(applicationContext, id) { x ->
-            x.lastRun = System.currentTimeMillis()
-            x.lastResult = text
-            x.total += n
-        }
-        if (n > 0) Sched.doneNote(applicationContext, it, text)
-        Sched.list(applicationContext).firstOrNull { x -> x.id == id }?.let { x -> Sched.plan(applicationContext, x) }
+        if (Sched.list(applicationContext).any { x -> x.id == id && x.bfPage != 0 }) Queue.add(applicationContext, Queue.FULL, id)
+        return Result.success()
+    }
+}
+
+class OneWorker(ctx: Context, params: WorkerParameters) : Worker(ctx, params) {
+    override fun doWork(): Result {
+        inputData.getString("post")?.let { p -> Sched.one(applicationContext, p, inputData.getString("folder")?.ifBlank { null } ?: "받은 작품") }
         return Result.success()
     }
 }

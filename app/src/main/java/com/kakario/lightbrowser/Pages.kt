@@ -488,11 +488,13 @@ class Pages(private val a: MainActivity) {
             section(body, "목록 전부 받기 ${fulls.size}개")
             fulls.forEach { it ->
                 val running = it.bfPage != 0
-                row(body, it.name, (if (running) "받는 중 · " else "") + it.bfText.ifEmpty { "대기" } + " · 누적 ${it.total}장" +
+                val mine = Queue.list(a).firstOrNull { q -> q.kind == Queue.FULL && q.id == it.id }
+                val stuck = mine != null && mine.fail.isNotEmpty()
+                row(body, it.name, (if (stuck) "멈춤 · " else if (!running) "" else if (mine?.qid == Queue.current) "받는 중 · " else "대기 · ") + it.bfText.ifEmpty { "대기" } + " · 누적 ${it.total}장" +
                     (if (it.zip) " · 압축" else "") + (if (it.ftp) " · FTP" else ""), null) {
                     val acts = listOf<Pair<String, () -> Unit>>(
-                        (if (running) "멈추기" else "이어서 받기 (받은 글은 건너뜀)") to {
-                            if (running) Sched.stopBackfill(a, it.id) else Sched.startBackfill(a, it.id)
+                        (if (running && !stuck) "멈추기" else "이어서 받기 (받은 글은 건너뜀)") to {
+                            if (running && !stuck) Sched.stopBackfill(a, it.id) else Sched.startBackfill(a, it.id)
                             back(); openSchedules()
                         },
                         "페이지 열기" to { back(); a.openUrl(it.url) },
@@ -552,6 +554,84 @@ class Pages(private val a: MainActivity) {
         }
     }
 
+    // ================= 받기 대기열 =================
+
+    /** 줄 선 순서 그대로 보여줌. 2초마다 새로 고침 */
+    fun openQueue() {
+        val box = page("받기 대기열", "queue")
+        val body = LinearLayout(a).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, 0, 0, a.dp(24))
+        }
+        box.addView(FastScroll.wrap(ScrollView(a).apply { addView(body) }),
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        var shown = ""
+        var nowSub: TextView? = null
+        fun render() {
+            val names = Sched.list(a).associate { it.id to it.name }
+            fun name(r: Queue.Req) = when (r.kind) {
+                Queue.FULL -> "목록 전부 받기 · ${names[r.id] ?: ""}"
+                Queue.SCHED -> "예약 저장 · ${names[r.id] ?: ""}"
+                Queue.TEST -> "받기 테스트"
+                else -> Uri.decode(Uri.parse(r.post).lastPathSegment ?: r.post).substringBeforeLast(".html")
+            }
+            val order = Queue.order(a)
+            val bad = Queue.list(a).filter { it.fail.isNotEmpty() }
+            // 목록이 그대로면 진행 글자만 바꿈 (다시 그리지 않음)
+            val key = "${Queue.current}|" + order.joinToString(",") { "${it.qid}" } + "|" + bad.joinToString(",") { "${it.qid}" }
+            if (key == shown) { nowSub?.text = Queue.nowText.ifEmpty { "여는 중…" }; return }
+            shown = key
+            nowSub = null
+            body.removeAllViews()
+            if (order.isEmpty() && bad.isEmpty()) {
+                section(body, "비어 있음")
+                row(body, "받을 것이 없어요", "작품을 꾸욱 눌러 '이 작품 받기'를 하면 여기에 줄을 서요", null, null)
+                return
+            }
+            fun drop(r: Queue.Req) { if (r.kind == Queue.FULL) Sched.stopBackfill(a, r.id) else Queue.remove(a, r.qid); render() }
+            val now = order.firstOrNull { it.qid == Queue.current }
+            if (now != null) {
+                section(body, "지금 받는 것")
+                nowSub = row(body, name(now), Queue.nowText.ifEmpty { "여는 중…" }, null) {
+                    AlertDialog.Builder(a).setMessage("이걸 그만 받고 다음으로 넘어갈까요?")
+                        .setPositiveButton("그만 받기") { _, _ -> drop(now) }.setNegativeButton("계속 받기", null).show()
+                }
+            }
+            val rest = order.filter { it !== now }
+            if (rest.isNotEmpty()) {
+                section(body, "기다리는 것 ${rest.size}개")
+                rest.take(200).forEachIndexed { i, r ->
+                    row(body, "${i + 1}. ${name(r)}", r.folder.ifEmpty { null }, null) {
+                        AlertDialog.Builder(a).setMessage("대기열에서 뺄까요?")
+                            .setPositiveButton("빼기") { _, _ -> drop(r) }.setNegativeButton("닫기", null).show()
+                    }
+                }
+                if (rest.size > 200) row(body, "… 그 밖에 ${rest.size - 200}개", null, null, null)
+            }
+            if (bad.isNotEmpty()) {
+                section(body, "실패 ${bad.size}개")
+                row(body, "실패한 것 모두 다시 받기", null, null) { bad.forEach { Queue.retry(a, it) }; render() }
+                bad.take(200).forEach { r ->
+                    row(body, name(r), r.fail, null) {
+                        AlertDialog.Builder(a).setItems(arrayOf("다시 받기", "목록에서 빼기")) { _, w ->
+                            if (w == 0) { Queue.retry(a, r); render() } else drop(r)
+                        }.show()
+                    }
+                }
+            }
+            section(body, "정리")
+            row(body, "대기열 모두 비우기", "이미 받은 파일은 그대로 남아요", null) {
+                AlertDialog.Builder(a).setMessage("지금 받는 것까지 모두 멈추고 비울까요?")
+                    .setPositiveButton("비우기") { _, _ -> Queue.clear(a); render() }.setNegativeButton("취소", null).show()
+            }
+        }
+        render()
+        val tick = object : Runnable {
+            override fun run() { if (!body.isAttachedToWindow) return; render(); body.postDelayed(this, 2000) }
+        }
+        body.postDelayed(tick, 1000)
+    }
+
     // ================= 다운로드 (아래 다운로드 버튼) =================
 
     fun openDownloadCenter() {
@@ -578,6 +658,9 @@ class Pages(private val a: MainActivity) {
         row(body, "이 페이지 예약 저장", "정한 때마다 새 글·새 그림만 저장", null) { back(); a.menuAction(15) }
 
         section(body, "받는 중 · 받은 것")
+        val q = Queue.list(a)
+        row(body, "받기 대기열", q.count { it.fail.isEmpty() }.let { n -> if (n > 0) "남은 것 ${n}개 · 하나씩 차례로 받는 중" else "비어 있음" } +
+            q.count { it.fail.isNotEmpty() }.let { n -> if (n > 0) " · 실패 ${n}개" else "" }, null) { openQueue() }
         row(body, "작업 현황", if (active > 0) "받는 중 ${active}개 · 모두 ${jobs.size}개" else "이미지 받기 작업 ${jobs.size}개", null) { a.menuAction(18) }
         row(body, "받다 멈춘 작업", if (saves > 0) "저장해 둔 작업 ${saves}개" else "멈춘 작업 이어 받기·정리", null) { openStopped() }
         row(body, "전부 받기 · 예약 목록", "전부 받기 ${scheds.count { it.full }}개 · 예약 ${scheds.count { !it.full }}개", null) { openSchedules() }
@@ -635,6 +718,7 @@ class Pages(private val a: MainActivity) {
         section(body, "문제 확인")
         row(body, "받기 테스트 (지금 보던 페이지)", "목록이면 맨 아래 글 하나, 글이면 그 글을 화면 없이 받아 봐요", null) { back(); a.schedTest() }
         row(body, "지난 테스트 기록", "복사해서 채팅에 붙여 주세요", null) { a.showTestLog() }
+        row(body, "앱이 꺼진 기록 · 메모리", "튕겼을 때 왜 꺼졌는지와 지금 쓰는 메모리 · 복사해서 채팅에 붙여 주세요", null) { a.showLog("앱이 꺼진 기록", Diag.text(a)) }
     }
 
     fun openDownloads() {

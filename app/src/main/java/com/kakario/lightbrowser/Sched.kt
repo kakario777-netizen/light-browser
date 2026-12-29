@@ -436,6 +436,15 @@ object Sched {
         List(a.length()) { a.getJSONArray(it).let { x -> x.optString(2, x.getString(0)) } }.distinct()
     } catch (e: Exception) { emptyList() }
 
+    /** 글자가 숫자 하나뿐인 링크들 (목록 아래 '2' '3' 같은 쪽 번호). 주소에도 그 숫자가 들어 있는 것만 */
+    fun parseNumbered(res: String?): Set<String> = try {
+        val a = JSONArray(res ?: "[]")
+        (0 until a.length()).map { a.getJSONArray(it) }.filter { x ->
+            val t = x.optString(1).trim('[', ']', ' ')
+            t.length in 1..5 && t.all { c -> c.isDigit() } && Regex("(^|\\D)$t(\\D|$)").containsMatchIn(x.optString(2, x.getString(0)))
+        }.map { it.optString(2, it.getString(0)) }.toSet()
+    } catch (e: Exception) { emptySet() }
+
     /** 링크 모양: 같은 사이트·같은 경로에 번호만 다른 것끼리 같은 모양 (글 목록의 글 링크를 가려내려고) */
     fun shape(u: String): String {
         val p = Uri.parse(u)
@@ -463,13 +472,16 @@ object Sched {
      * 목록 아래 쪽 번호(1 2 3 … 끝)에서 '쪽 주소 틀'과 마지막 쪽 번호를 알아냄.
      * 목록 주소와 숫자 하나(쪽 번호)만 다른 링크들을 찾음: ?page=3 또는 /page/3 같은 것
      */
-    fun pageTemplate(listUrl: String, links: List<String>): Pair<String, Int>? {
+    fun pageTemplate(listUrl: String, res: String?): Pair<String, Int>? {
+        val links = parseRaw(res)
+        val numbered = parseNumbered(res)
         // 주소 끝 #2, #3 … 으로 쪽이 바뀌는 사이트
         val listBase = listUrl.substringBefore('#')
         val hashPages = links.mapNotNull { l -> if (l.substringBefore('#') == listBase) l.substringAfter('#', "").toIntOrNull() else null }
-        if (hashPages.size >= 2) return "$listBase#{N}" to hashPages.max()
+        if (hashPages.size >= 2 || hashPages.isNotEmpty() && links.any { it in numbered && it.substringBefore('#') == listBase }) return "$listBase#{N}" to hashPages.max()
         val lp = Uri.parse(listBase)
         val byKey = HashMap<String, MutableList<Pair<String, Int>>>()
+        val sure = HashSet<String>()   // 글자가 쪽 번호인 링크가 든 묶음
         for (l in links) {
             val p = Uri.parse(l.substringBefore('#'))
             if (p.host != lp.host) continue
@@ -484,6 +496,7 @@ object Sched {
                     (lp.queryParameterNames + k).forEach { q -> appendQueryParameter(q, if (q == k) "{N}" else lp.getQueryParameter(q)) }
                 }.build().toString().replace("%7BN%7D", "{N}")
                 byKey.getOrPut("q:$k") { mutableListOf() }.add(tpl to v)
+                if (l in numbered) sure.add("q:$k")
             } else {
                 // 경로에서 숫자 한 칸만 다름 (/list/3, /page/3)
                 val a = lp.pathSegments
@@ -500,9 +513,12 @@ object Sched {
                 val segs = b.toMutableList().also { s2 -> s2[idx] = "{N}" }
                 val tpl = p.buildUpon().path("/" + segs.joinToString("/")).build().toString().replace("%7BN%7D", "{N}")
                 byKey.getOrPut("p:$tpl") { mutableListOf() }.add(tpl to b[idx].toInt())
+                if (l in numbered) sure.add("p:$tpl")
             }
         }
-        val best = byKey.values.filter { it.size >= 2 }.maxByOrNull { it.size } ?: return null
+        // 쪽이 둘뿐이면 1쪽에는 '2' 링크 하나만 있음 → 글자가 번호면 하나라도 인정
+        val best = (byKey.filterKeys { it in sure }.values.maxByOrNull { it.size }
+            ?: byKey.values.filter { it.size >= 2 }.maxByOrNull { it.size }) ?: return null
         return best[0].first to best.maxOf { it.second }
     }
 
@@ -996,13 +1012,17 @@ object Sched {
     }
 
     /** 목록 페이지의 링크들. 안 열리면 잠깐 쉬었다가 몇 번 더 */
-    private fun openList(ctx: Context, url: String): String {
+    private fun openList(ctx: Context, url: String, shapes: Set<String>): String {
+        var last = ""
         for (t in 0 until 4) {
             if (t > 0) Queue.sleep(t * 10_000L)
             val (res, _) = loadAndRun(ctx, url, LINKS_JS, scroll = false)
-            if (parseLinks(res).isNotEmpty()) return res
+            val l = parseLinks(res)
+            if (l.isNotEmpty()) last = res
+            // 메뉴만 먼저 뜨고 글 목록은 늦게 뜨는 사이트: 글이 보일 때까지 다시
+            if (l.any { x -> shapes.isEmpty() || shape(x) in shapes }) return res
         }
-        return ""
+        return last
     }
 
     /**
@@ -1022,23 +1042,27 @@ object Sched {
         }
         if (it.bfPage <= 0 || it.bfTpl.isEmpty()) {
             // 처음: 목록에서 쪽 주소 틀과 마지막 쪽 찾기
-            val res = openList(ctx, it.url)
+            var res = openList(ctx, it.url, it.patterns.toSet())
             if (res.isEmpty()) return fail("목록 페이지가 안 열려요")
-            val tpl = pageTemplate(it.url, parseRaw(res))
-            if (tpl == null) {
-                update(ctx, id) { x -> x.bfPage = 0; x.bfText = "목록 아래 쪽 번호를 못 찾았어요" }
-                return true
+            var found = pageTemplate(it.url, res)
+            if (found == null) {
+                // 쪽 번호가 늦게 떴을 수 있으니 한 번 더
+                Queue.sleep(5000)
+                res = openList(ctx, it.url, it.patterns.toSet())
+                found = pageTemplate(it.url, res)
             }
+            // 그래도 없으면 (한 쪽뿐인 목록이거나 번호가 링크가 아닌 사이트) 지금 이 쪽만이라도 받음
+            val tpl = found ?: (it.url to 1)
             // 쪽 번호 줄에 끝 쪽이 다 안 보일 수 있어서, 마지막으로 보인 쪽을 열어 더 큰 번호가 있는지 몇 번 더 확인
             var max = tpl.second
-            for (k in 0 until 8) {
+            if (found != null) for (k in 0 until 8) {
                 val (r2, _) = loadAndRun(ctx, tpl.first.replace("{N}", max.toString()), LINKS_JS, scroll = false)
-                val more = pageTemplate(it.url, parseRaw(r2))?.second ?: 0
+                val more = pageTemplate(it.url, r2)?.second ?: 0
                 if (more <= max) break
                 max = more
             }
             Queue.check()
-            update(ctx, id) { x -> x.bfTpl = tpl.first; x.bfMax = max; x.bfPage = max; x.bfText = "마지막 ${max}쪽부터 시작" }
+            update(ctx, id) { x -> x.bfTpl = tpl.first; x.bfMax = max; x.bfPage = max; x.bfText = if (found == null) "쪽 번호가 없어서 이 한 쪽만 받아요" else "마지막 ${max}쪽부터 시작" }
             it = list(ctx).firstOrNull { x -> x.id == id } ?: return true
         }
         val conf = Ftp.conf(ctx)
@@ -1052,7 +1076,7 @@ object Sched {
             var sum = it.total
             progress = { post, n -> Queue.note(ctx, title, "$post\n이 작품 ${n}장 · 누적 ${sum + n}장 · ${page}/${it.bfMax}쪽") }
             while (page >= 1) {
-                val res = openList(ctx, it.bfTpl.replace("{N}", page.toString()))
+                val res = openList(ctx, it.bfTpl.replace("{N}", page.toString()), shapes)
                 if (res.isEmpty()) return fail("${page}쪽이 안 열려서 멈춤")
                 val posts = parseLinks(res).filter { l -> shapes.isEmpty() || shape(l) in shapes }
                 // 쪽 안에서는 맨 아래(오래된) 글부터
@@ -1075,8 +1099,9 @@ object Sched {
                 page--
                 update(ctx, id) { x -> x.bfPage = page.coerceAtLeast(0) }
             }
-            update(ctx, id) { x -> x.bfPage = 0; x.bfText = "처음부터 전부 받기 끝 (${it.bfMax}쪽)" }
-            doneNote(ctx, it, "처음부터 전부 받기 끝 · ${it.bfMax}쪽")
+            val end = if (it.bfTpl.contains("{N}")) "처음부터 전부 받기 끝 · ${it.bfMax}쪽" else "이 한 쪽 다 받음 · 쪽 번호는 못 찾았어요"
+            update(ctx, id) { x -> x.bfPage = 0; x.bfText = end }
+            doneNote(ctx, it, end)
         } finally {
             up?.close()
         }

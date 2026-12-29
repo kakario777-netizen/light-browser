@@ -247,7 +247,7 @@ class MainActivity : Activity() {
                     .setPositiveButton("확인", null).show()
                 return@evaluateJavascript
             }
-            val pages = Sched.pageTemplate(url, Sched.parseRaw(raw))
+            val pages = Sched.pageTemplate(url, raw)
             val posts = links.count { Sched.shape(it) in shapes }
             chooseMainName(wv, url, "이 목록 전부 받기") { picked ->
             val nm = picked.take(80)

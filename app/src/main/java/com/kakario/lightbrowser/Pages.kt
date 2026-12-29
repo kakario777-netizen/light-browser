@@ -597,6 +597,21 @@ class Pages(private val a: MainActivity) {
                         .setPositiveButton("그만 받기") { _, _ -> drop(now) }.setNegativeButton("계속 받기", null).show()
                 }
             }
+            if (bad.isNotEmpty()) {
+                section(body, "실패 ${bad.size}개")
+                row(body, "실패한 것 모두 다시 받기", "${bad.size}개를 대기열에 다시 세워요", null) { bad.forEach { Queue.retry(a, it) }; render() }
+                row(body, "실패 목록 비우기", "받은 파일은 그대로 남아요", null) {
+                    AlertDialog.Builder(a).setMessage("실패 목록을 비울까요? 비우면 여기서 다시 받을 수 없어요.")
+                        .setPositiveButton("비우기") { _, _ -> bad.forEach { Queue.remove(a, it.qid) }; render() }.setNegativeButton("취소", null).show()
+                }
+                bad.take(200).forEach { r ->
+                    row(body, name(r), listOf(r.folder, r.fail).filter { it.isNotEmpty() }.joinToString(" · "), null) {
+                        AlertDialog.Builder(a).setItems(arrayOf("다시 받기", "목록에서 빼기")) { _, w ->
+                            if (w == 0) { Queue.retry(a, r); render() } else drop(r)
+                        }.show()
+                    }
+                }
+            }
             val rest = order.filter { it !== now }
             if (rest.isNotEmpty()) {
                 section(body, "기다리는 것 ${rest.size}개")
@@ -607,17 +622,6 @@ class Pages(private val a: MainActivity) {
                     }
                 }
                 if (rest.size > 200) row(body, "… 그 밖에 ${rest.size - 200}개", null, null, null)
-            }
-            if (bad.isNotEmpty()) {
-                section(body, "실패 ${bad.size}개")
-                row(body, "실패한 것 모두 다시 받기", null, null) { bad.forEach { Queue.retry(a, it) }; render() }
-                bad.take(200).forEach { r ->
-                    row(body, name(r), r.fail, null) {
-                        AlertDialog.Builder(a).setItems(arrayOf("다시 받기", "목록에서 빼기")) { _, w ->
-                            if (w == 0) { Queue.retry(a, r); render() } else drop(r)
-                        }.show()
-                    }
-                }
             }
             section(body, "정리")
             row(body, "대기열 모두 비우기", "이미 받은 파일은 그대로 남아요", null) {

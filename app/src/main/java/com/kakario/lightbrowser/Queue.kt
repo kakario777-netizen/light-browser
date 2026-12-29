@@ -42,9 +42,10 @@ object Queue {
         val ftp: Boolean = false, var fail: String = "",
         var cur: String = "",       // 지금 받는 글과, 그 글에서 앱이 꺼진 횟수
         var tries: Int = 0,
+        var got: Int = 0,           // 몇 장 빠진 채 저장된 작품: 그때 받은 장수 (다시 받을 때 더 많이 받았으면 바꿔 넣음)
     ) {
         fun toJson() = JSONObject().put("q", qid).put("k", kind).put("id", id).put("p", post).put("f", folder)
-            .put("ftp", ftp).put("fail", fail).put("cur", cur).put("t", tries)
+            .put("ftp", ftp).put("fail", fail).put("cur", cur).put("t", tries).put("got", got)
         fun same(o: Req) = kind == o.kind && id == o.id && post == o.post
     }
 
@@ -64,7 +65,7 @@ object Queue {
         val a = JSONArray(file(ctx).readText())
         MutableList(a.length()) { i -> a.getJSONObject(i).let { o ->
             Req(o.getLong("q"), o.getString("k"), o.optLong("id"), o.optString("p"), o.optString("f"), o.optBoolean("ftp"),
-                o.optString("fail"), o.optString("cur"), o.optInt("t")) } }
+                o.optString("fail"), o.optString("cur"), o.optInt("t"), o.optInt("got")) } }
     } catch (e: Exception) { mutableListOf() }).also { items = it }
 
     /** 쓰다가 꺼져도 목록이 깨지지 않게 임시 파일에 쓰고 바꿔치기 */
@@ -127,6 +128,16 @@ object Queue {
     }
 
     @Synchronized fun failed(ctx: Context, r: Req, why: String) { r.fail = why; save(ctx) }
+
+    /** '목록 전부 받기' 중에 못 받은 작품을 실패 목록에 적어 둠 (나중에 다시 받기) */
+    @Synchronized fun addFailed(ctx: Context, id: Long, post: String, folder: String, why: String, got: Int) {
+        lastQid = maxOf(lastQid + 1, System.currentTimeMillis())
+        val r = Req(lastQid, ONE, id, post, folder, fail = why, got = got)
+        val l = load(ctx)
+        l.removeAll { it.same(r) && it.fail.isNotEmpty() }
+        if (l.none { it.same(r) }) l.add(r)
+        save(ctx)
+    }
 
     fun retry(ctx: Context, r: Req) {
         synchronized(this) { r.fail = ""; r.cur = ""; r.tries = 0; save(ctx) }

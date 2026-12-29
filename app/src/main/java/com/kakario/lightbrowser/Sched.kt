@@ -571,14 +571,20 @@ object Sched {
     }
 
     /** 글 하나 (처음부터 전부 받기에서 씀) */
-    fun savePost(ctx: Context, it: Item, post: String, up: Ftp.Session?): Int {
+    /** 방금 받은 작품에서 못 받은 장수 */
+    @Volatile private var lastFailed = 0
+    /** 다시 받기: 전에 이만큼 받아 둔 작품 (-1이면 처음 받는 것) */
+    @Volatile private var replaceOver = -1
+
+    fun savePost(ctx: Context, it: Item, post: String, up: Ftp.Session?, had: Int = -1): Int {
+        replaceOver = had
         var n = 0
-        for (t in 0 until 3) {
+        try { for (t in 0 until 3) {
             engineDied = false
             n = saveImagesOf(ctx, Item(it.id, post, it.name, 0, minPx = it.minPx, zip = it.zip), folderOverride = "", up = up).first.coerceAtLeast(0)
             if (n > 0 || !engineDied) break
             Queue.sleep(3000)   // 페이지 엔진이 죽어서 못 받은 것 → 잠깐 쉬고 다시
-        }
+        } } finally { replaceOver = -1 }
         return n
     }
 
@@ -630,6 +636,7 @@ object Sched {
     /** 한 페이지를 열어 그 안의 그림을 받음. folderOverride가 있으면 '예약이름/글 제목' 폴더에 */
     private fun saveImagesOf(ctx: Context, it: Item, folderOverride: String?, up: Ftp.Session?): Pair<Int, String> {
         val perPost = folderOverride != null
+        lastFailed = 0
         var (found, title) = if (perPost && it.url.contains("/reader/")) emptyMap<String, Int>() to "" else collect(ctx, it.url, onlyPost = perPost)
         // 글 페이지에 본문 그림이 없고 그림 뷰어로 가는 링크가 있으면 → 뷰어에서 한 장씩
         val reader = if (perPost && found.isEmpty()) (if (it.url.contains("/reader/")) it.url else lastReader) else null
@@ -715,7 +722,8 @@ object Sched {
         if (zipMode) {
             try {
                 val files = tmp.listFiles()?.sortedBy { f -> f.name } ?: emptyList()
-                if (files.isNotEmpty()) {
+                if (files.isNotEmpty() && replaceOver > 0 && saved <= replaceOver) rlog("전보다 더 받지 못해서 전에 받은 압축을 그대로 둠")
+                else if (files.isNotEmpty()) {
                     val zipName = postName.take(150) + ".zip"
                     val zf = File(tmp.parentFile, "${tmp.name}.zip")
                     java.util.zip.ZipOutputStream(java.io.BufferedOutputStream(java.io.FileOutputStream(zf))).use { z ->
@@ -723,8 +731,8 @@ object Sched {
                         files.forEach { f -> z.putNextEntry(java.util.zip.ZipEntry(f.name)); f.inputStream().use { s -> s.copyTo(z) }; z.closeEntry() }
                     }
                     val sub = clean(it.name)
-                    if (saveFile(ctx, sub, zipName, "application/zip", zf)) rlog("압축 저장 ${zf.length() / 1024}KB (${files.size}장) → $sub/$zipName")
-                    else { failed++; rlog("압축 저장 실패: $zipName") }
+                    if (saveFile(ctx, sub, zipName, "application/zip", zf, replace = replaceOver > 0)) rlog("압축 저장 ${zf.length() / 1024}KB (${files.size}장) → $sub/$zipName")
+                    else { failed++; saved = 0; rlog("압축 저장 실패: $zipName") }
                     if (up != null) {
                         if (up.uploadFile(sub, zipName, zf)) rlog("FTP 올림 → $sub/$zipName") else rlog("FTP 올리기 실패: ${up.error}")
                     }
@@ -732,11 +740,13 @@ object Sched {
                 }
             } catch (e: Exception) {
                 failed++
+                saved = 0
                 rlog("압축 오류: ${e.message}")
             } finally {
                 tmp.deleteRecursively()
             }
         }
+        lastFailed = failed
         // 기억은 최근 것 위주로 (파일이 끝없이 커지지 않게)
         if (!perPost) {
             val o = JSONObject().put("u", JSONArray(seen.toList().takeLast(20000))).put("h", JSONArray(hashes.toList().takeLast(20000)))
@@ -823,8 +833,13 @@ object Sched {
     private fun clean(s: String) = s.replace(Regex("[\\\\/:*?\"<>|\\n\\r\\t]"), "_").replace(Regex("\\s+"), " ").trim().trimEnd('.').ifBlank { "img" }
 
     /** 큰 파일(zip)을 다운로드/라이트 브라우저/<폴더>/에 저장 */
-    private fun saveFile(ctx: Context, folder: String, name: String, mime: String, f: File): Boolean = try {
+    private fun saveFile(ctx: Context, folder: String, name: String, mime: String, f: File, replace: Boolean = false): Boolean = try {
         if (Build.VERSION.SDK_INT >= 29) {
+            // 새 파일이 다 저장된 뒤에 지울 옛 파일
+            val old = if (!replace) emptyList() else ctx.contentResolver.query(MediaStore.Downloads.EXTERNAL_CONTENT_URI, arrayOf(MediaStore.MediaColumns._ID),
+                "${MediaStore.MediaColumns.DISPLAY_NAME}=? AND ${MediaStore.MediaColumns.RELATIVE_PATH}=?",
+                arrayOf(name, Environment.DIRECTORY_DOWNLOADS + "/라이트 브라우저/" + folder + "/"), null)
+                ?.use { c -> generateSequence { if (c.moveToNext()) c.getLong(0) else null }.toList() } ?: emptyList()
             val cv = ContentValues().apply {
                 put(MediaStore.MediaColumns.DISPLAY_NAME, name)
                 put(MediaStore.MediaColumns.MIME_TYPE, mime)
@@ -834,6 +849,7 @@ object Sched {
             val uri = ctx.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv)!!
             ctx.contentResolver.openOutputStream(uri)!!.use { o -> f.inputStream().use { it.copyTo(o) } }
             ctx.contentResolver.update(uri, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null)
+            old.forEach { id -> runCatching { ctx.contentResolver.delete(android.content.ContentUris.withAppendedId(MediaStore.Downloads.EXTERNAL_CONTENT_URI, id), null, null) } }
             true
         } else {
             val dir = File(ctx.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), folder).apply { mkdirs() }
@@ -949,11 +965,22 @@ object Sched {
         Queue.note(ctx, title, "여는 중…", force = true)
         progress = { name, k -> Queue.note(ctx, title, "$name\n${k}장 받음") }
         val conf = Ftp.conf(ctx)
-        val up = if (conf.ok) Ftp.Session(conf) else null
+        // '목록 전부 받기'에서 실패한 작품이면 그 목록의 압축·FTP 설정을 따름
+        val from = if (r.id != 0L) list(ctx).firstOrNull { x -> x.id == r.id } else null
+        val up = if (conf.ok && from?.ftp != false) Ftp.Session(conf) else null
+        val item = Item(2, r.post, r.folder, 0, zip = from?.zip != false)
+        val had = if (r.got > 0) r.got else -1
         try {
-            var n = savePost(ctx, Item(2, r.post, r.folder, 0), r.post, up)
-            if (n == 0) { Queue.sleep(5000); n = savePost(ctx, Item(2, r.post, r.folder, 0), r.post, up) }
-            if (n == 0) { Queue.failed(ctx, r, "그림을 못 받음"); return false }
+            var n = savePost(ctx, item, r.post, up, had)
+            if (n == 0) { Queue.sleep(5000); n = savePost(ctx, item, r.post, up, had) }
+            if (n == 0) { Queue.failed(ctx, r, if (r.got > 0) "전에 ${r.got}장 받음 · 이번엔 못 받음" else "그림을 못 받음"); return false }
+            if (lastFailed > 0) {
+                val bad = lastFailed
+                r.got = maxOf(r.got, n)
+                Queue.failed(ctx, r, "${n}장 받음 · ${bad}장 빠짐")
+                doneNote(ctx, Item(2000, r.post, r.folder, 0), "${bad}장이 빠진 작품이 있어요 · 받기 대기열에서 다시 받을 수 있어요")
+                return false
+            }
             oneDone++
             // 알림은 하나만 두고 고쳐 씀 (작품마다 쌓이지 않게)
             doneNote(ctx, Item(2000, r.post, r.folder, 0), "작품 ${oneDone}개 받음 · 방금 ${n}장" +
@@ -1087,8 +1114,18 @@ object Sched {
                         update(ctx, id) { x -> x.bfText = "${page}쪽까지 · 먼저 할 것 하고 이어 받아요" }
                         return false
                     }
-                    val n = if (Queue.begin(ctx, r, post)) savePost(ctx, it, post, up) else 0
-                    if (n == 0) Queue.check()   // 인터넷이 끊겨 멈춘 것이면 '받은 글'로 치지 않음
+                    lastFailed = 0
+                    val tried = Queue.begin(ctx, r, post)
+                    val n = if (tried) savePost(ctx, it, post, up) else 0
+                    val lost = lastFailed
+                    if (n == 0 || lost > 0) {
+                        Queue.check()   // 인터넷이 끊겨 멈춘 것이면 '받은 글'로 치지 않음
+                        Queue.addFailed(ctx, id, post, it.name, when {
+                            !tried -> "받다가 앱이 여러 번 꺼져서 건너뜀"
+                            n == 0 -> "그림을 못 받음"
+                            else -> "${n}장 받음 · ${lost}장 빠짐"
+                        }, n)
+                    }
                     Queue.end(ctx, r)
                     seen.add(post)
                     runCatching { seenF.writeText(JSONArray(seen.toList().takeLast(50000)).toString()) }
@@ -1101,7 +1138,8 @@ object Sched {
             }
             val end = if (it.bfTpl.contains("{N}")) "처음부터 전부 받기 끝 · ${it.bfMax}쪽" else "이 한 쪽 다 받음 · 쪽 번호는 못 찾았어요"
             update(ctx, id) { x -> x.bfPage = 0; x.bfText = end }
-            doneNote(ctx, it, end)
+            val missed = Queue.list(ctx).count { q -> q.kind == Queue.ONE && q.id == id }
+            doneNote(ctx, it, end + (if (missed > 0) " · 못 받은 작품 ${missed}개는 받기 대기열에서 다시 받을 수 있어요" else ""))
         } finally {
             up?.close()
         }
